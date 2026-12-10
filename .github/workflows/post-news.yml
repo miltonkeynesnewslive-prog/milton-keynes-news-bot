@@ -1,5 +1,8 @@
 name: "Post Milton Keynes News"
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
     inputs:
@@ -9,8 +12,8 @@ on:
         default: 'no'
         type: choice
         options:
-          - 'yes'
-          - 'no'
+          - yes
+          - no
 
 jobs:
   post-news:
@@ -25,8 +28,7 @@ jobs:
           python-version: '3.10'
 
       - name: Install dependencies
-        run: |
-          pip install feedparser requests Pillow
+        run: pip install feedparser requests
 
       - name: Run the news posting script
         env:
@@ -37,9 +39,6 @@ jobs:
           EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           EMAIL_RECEIVER: ${{ secrets.EMAIL_RECEIVER }}
           APPROVAL_TOKEN: ${{ secrets.APPROVAL_TOKEN }}
-          HTML_CSS_API_KEY: ${{ secrets.HTML_CSS_API_KEY }}
-          HTML_CSS_USER_ID: ${{ secrets.HTML_CSS_USER_ID }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
           APPROVE: ${{ github.event.inputs.approve }}
         run: python post_news.py

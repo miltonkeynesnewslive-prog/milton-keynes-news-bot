@@ -118,7 +118,32 @@ def _dedupe_key(title):
     return " ".join(words[:5])   # first 5 significant words
 
 
+def _extract_og_image(url):
+    """Pull the og:image or twitter:image from an article page."""
+    try:
+        r = requests.get(url, timeout=15, headers={
+            "User-Agent": "Mozilla/5.0 (compatible; MKNewsBot/1.0)"
+        })
+        if r.status_code == 200:
+            html = r.text
+            for pattern in [
+                r'<meta\s+(?:property|name)=["\']og:image["\']\s+content=["\']([^"\']+)["\']',
+                r'<meta\s+content=["\']([^"\']+)["\']\s+(?:property|name)=["\']og:image["\']',
+                r'<meta\s+(?:property|name)=["\']twitter:image["\']\s+content=["\']([^"\']+)["\']',
+                r'<meta\s+content=["\']([^"\']+)["\']\s+(?:property|name)=["\']twitter:image["\']',
+            ]:
+                m = re.search(pattern, html, re.IGNORECASE)
+                if m:
+                    img_url = m.group(1).strip()
+                    if img_url.startswith("http"):
+                        return img_url
+    except Exception:
+        pass
+    return None
+
+
 def _article_image(entry):
+    # 1. RSS media_content / media_thumbnail
     try:
         if getattr(entry, "media_content", None):
             u = entry.media_content[0].get("url")
@@ -133,8 +158,18 @@ def _article_image(entry):
                 return u
     except Exception:
         pass
+    # 2. Inline <img> in summary
     m = re.search(r'<img[^>]+src="([^"]+)"', entry.get("summary", ""))
-    return m.group(1) if m else None
+    if m:
+        return m.group(1)
+    # 3. og:image from the article page itself
+    link = entry.get("link")
+    if link:
+        og = _extract_og_image(link)
+        if og:
+            print(f"   ✅ Found og:image for: {_clean_title(entry.get('title', ''))[:50]}")
+            return og
+    return None
 
 
 def get_today_stories(max_items=MAX_STORIES):

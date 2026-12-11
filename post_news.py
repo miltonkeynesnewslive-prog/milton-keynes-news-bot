@@ -2,24 +2,86 @@
 Milton Keynes News Bot — Instagram auto-poster.
 
 Simple flow: fetch latest news → generate caption with AI → extract article
-image (og:image) → post to Instagram. Triggered by cron-job.org via
-workflow_dispatch.
+image (og:image) or generate branded card → post to Instagram.
+Triggered by cron-job.org via workflow_dispatch.
 """
 
 import os
 import re
 import json
 import time
+import base64
+from io import BytesIO
 from datetime import datetime
 
 import feedparser
 import requests
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageEnhance
 
 # === CONFIGURATION ===
 INSTAGRAM_ACCESS_TOKEN = os.environ.get("INSTAGRAM_ACCESS_TOKEN")
 INSTAGRAM_BUSINESS_ID = os.environ.get("INSTAGRAM_BUSINESS_ID")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+GH_TOKEN = os.environ.get("APPROVAL_TOKEN")
+GH_REPO = os.environ.get("GITHUB_REPOSITORY")
 RSS_FEED_URL = "https://www.miltonkeynes.co.uk/rss"
+LOGO_URL = "https://raw.githubusercontent.com/miltonkeynesnewslive-prog/milton-keynes-news-bot/main/MK%20News%20Logo.png"
+
+W, H = 1080, 1080  # square for Instagram image posts
+RED = (204, 0, 0)
+WHITE = (255, 255, 255)
+CARD_FILE = "news_card.png"
+HOSTED_PATH = "cards/latest.png"
+
+
+# === Fonts ===
+def _font(size, bold=True):
+    for path in ("oswald.ttf", "Oswald.ttf"):
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                pass
+    base = "/usr/share/fonts/truetype/dejavu/"
+    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    try:
+        return ImageFont.truetype(base + name, size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def _wrap(draw, text, font, max_width):
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        trial = (cur + " " + w).strip()
+        if draw.textlength(trial, font=font) <= max_width:
+            cur = trial
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _vertical_gradient(size, top_rgba, bottom_rgba):
+    w, h = size
+    grad = Image.new("RGBA", (1, h))
+    for y in range(h):
+        t = y / max(h - 1, 1)
+        grad.putpixel((0, y), tuple(int(top_rgba[i] + (bottom_rgba[i] - top_rgba[i]) * t) for i in range(4)))
+    return grad.resize((w, h))
+
+
+def _download_image(url):
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        if r.status_code == 200 and r.content:
+            return Image.open(BytesIO(r.content)).convert("RGBA")
+    except Exception as e:
+        print(f"   ⚠️ image download failed: {e}")
+    return None
 
 
 # === STEP 1: Fetch the latest news ===
@@ -101,7 +163,7 @@ def generate_with_ai(article):
     return {"headline": article["title"][:60], "caption": article["title"]}
 
 
-# === STEP 3: Extract article image (og:image) or fall back to placeholder ===
+# === STEP 3: Get article image or generate branded card ===
 def extract_article_image(article_url):
     """Pull the og:image or twitter:image from the news article page."""
     print(f"🖼️ Extracting image from article: {article_url[:80]}...")
@@ -129,21 +191,116 @@ def extract_article_image(article_url):
     return None
 
 
-def create_placeholder_image(headline):
-    """Fallback: branded placeholder via placehold.co."""
-    formatted_text = f"MK NEWS | {headline}"
-    encoded_text = requests.utils.quote(formatted_text)
-    image_url = f"https://placehold.co/1080x1080/cc0000/ffffff?text={encoded_text}"
-    print("🖼️ Using placeholder image (no article image found)")
-    return image_url
+def generate_branded_card(headline):
+    """Build a branded 1080x1080 news card matching the reel style:
+    red gradient background, MK News logo badge, headline text, red footer bar.
+    Returns local file path.
+    """
+    print("🖼️ Generating branded card (no article image)...")
+    card = Image.new("RGB", (W, H), (17, 17, 17))
+
+    # Red gradient background
+    grad = _vertical_gradient((W, H), (204, 0, 0, 255), (20, 0, 0, 255)).convert("RGB")
+    card.paste(grad, (0, 0))
+
+    # Subtle dark overlay at bottom for text legibility
+    rgba = card.convert("RGBA")
+    rgba = Image.alpha_composite(
+        rgba,
+        _vertical_gradient((W, H), (0, 0, 0, 0), (0, 0, 0, 180)),
+    )
+    card = rgba.convert("RGB")
+
+    # Logo badge (top-left)
+    logo_img = _download_image(LOGO_URL)
+    if logo_img is not None:
+        logo_w = 160
+        pad = 20
+        ratio = logo_w / logo_img.width
+        lh = int(logo_img.height * ratio)
+        logo_r = logo_img.resize((logo_w, lh), Image.LANCZOS)
+        bw, bh = logo_w + pad * 2, lh + pad * 2
+        draw = ImageDraw.Draw(card)
+        draw.rounded_rectangle([50, 50, 50 + bw, 50 + bh], radius=20, fill=WHITE)
+        card.paste(logo_r, (50 + pad, 50 + pad), logo_r if logo_r.mode == "RGBA" else None)
+
+    draw = ImageDraw.Draw(card)
+
+    # Red accent bar above headline
+    hfont = _font(64)
+    lines = _wrap(draw, headline.upper(), hfont, W - 120)[:5]
+    line_h = hfont.size + 10
+    y = H - 180 - line_h * len(lines)
+    draw.rounded_rectangle([55, y - 32, 55 + 100, y - 20], radius=5, fill=RED)
+
+    # Headline text
+    for ln in lines:
+        draw.text((55, y), ln, font=hfont, fill=WHITE)
+        y += line_h
+
+    # Red footer bar
+    draw.rectangle([0, H - 80, W, H], fill=RED)
+    draw.text((55, H - 68), "@miltonkeynes_news", font=_font(36), fill=WHITE)
+
+    card.save(CARD_FILE, "PNG")
+    print("✅ Branded card generated.")
+    return CARD_FILE
+
+
+def host_card_image(local_path):
+    """Upload the generated card to the GitHub repo so Instagram can fetch it via URL."""
+    if not GH_TOKEN or not GH_REPO:
+        print("❌ Cannot host card: APPROVAL_TOKEN or GITHUB_REPOSITORY missing.")
+        return None
+    print("⬆️ Uploading card image to GitHub for hosting...")
+    headers = {"Authorization": f"token {GH_TOKEN}", "Accept": "application/vnd.github+json"}
+    owner, repo = GH_REPO.split("/")
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{HOSTED_PATH}"
+
+    # Check if file exists (need sha to update)
+    sha = None
+    r = requests.get(api_url, headers=headers)
+    if r.status_code == 200:
+        sha = r.json().get("sha")
+
+    with open(local_path, "rb") as f:
+        content = base64.b64encode(f.read()).decode("utf-8")
+
+    payload = {"message": "Update news card image", "content": content, "branch": "main"}
+    if sha:
+        payload["sha"] = sha
+
+    r = requests.put(api_url, headers=headers, json=payload)
+    if r.status_code not in (200, 201):
+        print(f"❌ Card upload failed ({r.status_code}): {r.text[:200]}")
+        return None
+
+    # Use raw.githubusercontent URL (publicly accessible)
+    url = f"https://raw.githubusercontent.com/{GH_REPO}/main/{HOSTED_PATH}?t={int(time.time())}"
+    print(f"✅ Card hosted: {url[:80]}...")
+    return url
 
 
 def get_image_url(article, headline):
-    """Get the best available image URL for the post."""
+    """Get the best available image URL for the post.
+    Priority: 1) og:image from article  2) branded card generated with Pillow
+    """
+    # 1. Try extracting the actual article image
     img = extract_article_image(article["link"])
     if img:
         return img
-    return create_placeholder_image(headline)
+
+    # 2. Generate branded card and host it on GitHub
+    card_path = generate_branded_card(headline)
+    hosted_url = host_card_image(card_path)
+    if hosted_url:
+        return hosted_url
+
+    # 3. Ultimate fallback — this shouldn't happen if GitHub hosting works
+    print("⚠️ Could not host card image. Using simple placeholder.")
+    formatted_text = f"MK NEWS | {headline}"
+    encoded_text = requests.utils.quote(formatted_text)
+    return f"https://placehold.co/1080x1080/cc0000/ffffff?text={encoded_text}"
 
 
 # === STEP 4: Post to Instagram ===

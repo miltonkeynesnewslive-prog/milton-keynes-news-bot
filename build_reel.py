@@ -118,12 +118,46 @@ def _dedupe_key(title):
     return " ".join(words[:5])   # first 5 significant words
 
 
-def _extract_og_image(url):
-    """Pull the og:image or twitter:image from an article page."""
+_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+
+def _resolve_url(url):
+    """Follow redirects (especially Google News) to get the real article URL."""
     try:
-        r = requests.get(url, timeout=15, headers={
-            "User-Agent": "Mozilla/5.0 (compatible; MKNewsBot/1.0)"
-        })
+        r = requests.head(url, allow_redirects=True, timeout=10,
+                          headers={"User-Agent": _BROWSER_UA})
+        if r.url and r.url != url and "google" not in r.url:
+            return r.url
+    except Exception:
+        pass
+    try:
+        r = requests.get(url, allow_redirects=True, timeout=10,
+                         headers={"User-Agent": _BROWSER_UA}, stream=True)
+        final = r.url
+        # If still on Google, try to extract the real URL from the page
+        if "google" in final:
+            chunk = r.content[:10000].decode("utf-8", errors="ignore")
+            # Google News often embeds the real URL in a data-url attribute or redirect
+            m = re.search(r'href="(https?://(?!news\.google)[^"]+)"', chunk)
+            if m:
+                final = m.group(1)
+        r.close()
+        if final != url:
+            return final
+    except Exception:
+        pass
+    return url
+
+
+def _extract_og_image(url):
+    """Pull the og:image or twitter:image from an article page.
+    Resolves Google News redirects first, uses a real browser User-Agent."""
+    # Resolve redirects (critical for Google News links)
+    real_url = _resolve_url(url) if "google" in url else url
+    try:
+        r = requests.get(real_url, timeout=15, allow_redirects=True,
+                         headers={"User-Agent": _BROWSER_UA})
         if r.status_code == 200:
             html = r.text
             for pattern in [
@@ -162,7 +196,7 @@ def _article_image(entry):
     m = re.search(r'<img[^>]+src="([^"]+)"', entry.get("summary", ""))
     if m:
         return m.group(1)
-    # 3. og:image from the article page itself
+    # 3. og:image from the article page itself (resolves Google News redirects)
     link = entry.get("link")
     if link:
         og = _extract_og_image(link)

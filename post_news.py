@@ -1,9 +1,9 @@
 """
 Milton Keynes News Bot — Instagram auto-poster.
 
-Simple flow: fetch latest news → generate caption with AI → extract article
-image (og:image) or generate branded card → post to Instagram.
-Triggered by cron-job.org via workflow_dispatch.
+Fetches latest news from multiple MK feeds → generates caption with AI →
+uses article image (og:image) if available, otherwise generates a branded
+card → posts to Instagram. Triggered by cron-job.org via workflow_dispatch.
 """
 
 import os
@@ -24,8 +24,15 @@ INSTAGRAM_BUSINESS_ID = os.environ.get("INSTAGRAM_BUSINESS_ID")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 GH_TOKEN = os.environ.get("APPROVAL_TOKEN")
 GH_REPO = os.environ.get("GITHUB_REPOSITORY")
-RSS_FEED_URL = "https://www.miltonkeynes.co.uk/rss"
+
+RSS_FEEDS = [
+    "https://www.miltonkeynes.co.uk/news/rss",
+    "https://www.milton-keynes.gov.uk/news/rss.xml",
+    "https://news.google.com/rss/search?q=Thames+Valley+Police+Milton+Keynes&hl=en-GB&gl=GB&ceid=GB:en",
+]
+
 LOGO_URL = "https://raw.githubusercontent.com/miltonkeynesnewslive-prog/milton-keynes-news-bot/main/MK%20News%20Logo.png"
+POSTED_FILE = "posted_history.json"
 
 W, H = 1080, 1080  # square for Instagram image posts
 RED = (204, 0, 0)
@@ -84,25 +91,161 @@ def _download_image(url):
     return None
 
 
-# === STEP 1: Fetch the latest news ===
-def fetch_latest_news():
-    print("📰 Fetching latest news from Milton Keynes Citizen...")
+# === GitHub helpers ===
+def _gh_headers():
+    return {"Authorization": f"token {GH_TOKEN}", "Accept": "application/vnd.github+json"}
+
+
+def _gh_file_url(path):
+    owner, repo = GH_REPO.split("/")
+    return f"https://api.github.com/repos/{owner}/{repo}/contents/{path}"
+
+
+# === Posted history (avoid duplicate posts) ===
+def load_posted_history():
+    """Load list of previously posted article titles from GitHub."""
+    if not GH_TOKEN or not GH_REPO:
+        return []
     try:
-        feed = feedparser.parse(RSS_FEED_URL)
-        if not feed.entries:
-            print("❌ No articles found.")
-            return None
-        latest = feed.entries[0]
-        print(f"✅ Found: {latest.title}")
-        return {
-            "title": latest.title,
-            "content": latest.get("summary", latest.get("description", "")),
-            "link": latest.link,
-            "published": latest.get("published", ""),
-        }
+        r = requests.get(_gh_file_url(POSTED_FILE), headers=_gh_headers())
+        if r.status_code == 200:
+            content = base64.b64decode(r.json()["content"]).decode("utf-8")
+            return json.loads(content)
+    except Exception:
+        pass
+    return []
+
+
+def save_posted_history(history, title):
+    """Add title to posted history and save to GitHub."""
+    if not GH_TOKEN or not GH_REPO:
+        return
+    history.append(title)
+    history = history[-50:]  # keep last 50
+    content = base64.b64encode(json.dumps(history, indent=2).encode()).decode()
+    url = _gh_file_url(POSTED_FILE)
+    sha = None
+    try:
+        r = requests.get(url, headers=_gh_headers())
+        if r.status_code == 200:
+            sha = r.json().get("sha")
+    except Exception:
+        pass
+    payload = {"message": "Update posted history", "content": content, "branch": "main"}
+    if sha:
+        payload["sha"] = sha
+    try:
+        requests.put(url, headers=_gh_headers(), json=payload)
     except Exception as e:
-        print(f"❌ Error fetching news: {e}")
+        print(f"⚠️ Could not save posted history: {e}")
+
+
+# === Helpers ===
+def _clean_title(title):
+    return re.sub(r"\s+-\s+[^-]+$", "", title or "").strip()
+
+
+def _entry_time(entry):
+    t = entry.get("published_parsed") or entry.get("updated_parsed")
+    try:
+        return time.mktime(t) if t else 0
+    except Exception:
+        return 0
+
+
+def _dedupe_key(title):
+    words = re.findall(r"[a-z0-9]+", title.lower())
+    return " ".join(words[:5])
+
+
+def _resolve_url(url):
+    """Follow redirects (especially Google News) to get the real article URL."""
+    try:
+        r = requests.head(url, allow_redirects=True, timeout=10,
+                          headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
+        if r.url and r.url != url:
+            return r.url
+    except Exception:
+        pass
+    # Fallback: try GET with redirects
+    try:
+        r = requests.get(url, allow_redirects=True, timeout=10,
+                         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                         stream=True)
+        if r.url and r.url != url:
+            r.close()
+            return r.url
+        r.close()
+    except Exception:
+        pass
+    return url
+
+
+# === STEP 1: Fetch the latest news from all feeds ===
+def fetch_latest_news():
+    print("📰 Fetching latest news from all MK feeds...")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "Accept": "application/rss+xml, application/xml, text/xml, */*",
+    }
+    posted = load_posted_history()
+    posted_keys = [_dedupe_key(t) for t in posted]
+
+    all_entries = []
+    for url in RSS_FEEDS:
+        try:
+            resp = requests.get(url, headers=headers, timeout=30)
+            feed = feedparser.parse(resp.content if resp.status_code == 200 else url)
+            if feed.entries:
+                print(f"   ✅ {len(feed.entries)} from {url[:50]}...")
+                all_entries.extend(feed.entries)
+        except Exception as e:
+            print(f"   ⚠️ Feed failed: {url[:50]}... — {e}")
+
+    if not all_entries:
+        print("❌ No articles found from any feed.")
         return None
+
+    # Sort by time, newest first
+    all_entries.sort(key=_entry_time, reverse=True)
+
+    # Pick the first article not already posted
+    for entry in all_entries:
+        title = _clean_title(entry.get("title", ""))
+        if not title:
+            continue
+        key = _dedupe_key(title)
+        if any(key == k or key in k or k in key for k in posted_keys):
+            continue
+
+        link = entry.get("link", "")
+        # Resolve Google News redirects to the actual article URL
+        if "news.google.com" in link:
+            link = _resolve_url(link)
+
+        print(f"✅ Selected: {title[:60]}...")
+        return {
+            "title": title,
+            "content": re.sub(r"<[^>]+>", "", entry.get("summary", entry.get("description", "")))[:500],
+            "link": link,
+            "published": entry.get("published", ""),
+            "_posted_history": posted,
+        }
+
+    print("⚠️ All recent articles already posted. Using latest anyway.")
+    entry = all_entries[0]
+    title = _clean_title(entry.get("title", ""))
+    link = entry.get("link", "")
+    if "news.google.com" in link:
+        link = _resolve_url(link)
+    return {
+        "title": title,
+        "content": re.sub(r"<[^>]+>", "", entry.get("summary", entry.get("description", "")))[:500],
+        "link": link,
+        "published": entry.get("published", ""),
+        "_posted_history": posted,
+    }
 
 
 # === STEP 2: Generate headline and caption with AI ===
@@ -168,8 +311,9 @@ def extract_article_image(article_url):
     """Pull the og:image or twitter:image from the news article page."""
     print(f"🖼️ Extracting image from article: {article_url[:80]}...")
     try:
-        r = requests.get(article_url, timeout=15, headers={
-            "User-Agent": "Mozilla/5.0 (compatible; MKNewsBot/1.0)"
+        r = requests.get(article_url, timeout=15, allow_redirects=True, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
         })
         if r.status_code == 200:
             html = r.text
@@ -192,7 +336,7 @@ def extract_article_image(article_url):
 
 
 def generate_branded_card(headline):
-    """Build a branded 1080x1080 news card matching the reel style:
+    """Build a branded 1080x1080 news card:
     red gradient background, MK News logo badge, headline text, red footer bar.
     Returns local file path.
     """
@@ -253,13 +397,11 @@ def host_card_image(local_path):
         print("❌ Cannot host card: APPROVAL_TOKEN or GITHUB_REPOSITORY missing.")
         return None
     print("⬆️ Uploading card image to GitHub for hosting...")
-    headers = {"Authorization": f"token {GH_TOKEN}", "Accept": "application/vnd.github+json"}
-    owner, repo = GH_REPO.split("/")
-    api_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{HOSTED_PATH}"
+    api_url = _gh_file_url(HOSTED_PATH)
 
     # Check if file exists (need sha to update)
     sha = None
-    r = requests.get(api_url, headers=headers)
+    r = requests.get(api_url, headers=_gh_headers())
     if r.status_code == 200:
         sha = r.json().get("sha")
 
@@ -270,12 +412,12 @@ def host_card_image(local_path):
     if sha:
         payload["sha"] = sha
 
-    r = requests.put(api_url, headers=headers, json=payload)
+    r = requests.put(api_url, headers=_gh_headers(), json=payload)
     if r.status_code not in (200, 201):
         print(f"❌ Card upload failed ({r.status_code}): {r.text[:200]}")
         return None
 
-    # Use raw.githubusercontent URL (publicly accessible)
+    # Use raw.githubusercontent URL (publicly accessible) with cache-bust
     url = f"https://raw.githubusercontent.com/{GH_REPO}/main/{HOSTED_PATH}?t={int(time.time())}"
     print(f"✅ Card hosted: {url[:80]}...")
     return url
@@ -296,7 +438,7 @@ def get_image_url(article, headline):
     if hosted_url:
         return hosted_url
 
-    # 3. Ultimate fallback — this shouldn't happen if GitHub hosting works
+    # 3. Ultimate fallback
     print("⚠️ Could not host card image. Using simple placeholder.")
     formatted_text = f"MK NEWS | {headline}"
     encoded_text = requests.utils.quote(formatted_text)
@@ -362,6 +504,8 @@ def main():
         print("❌ No article found. Exiting.")
         return
 
+    posted_history = article.pop("_posted_history", [])
+
     ai_content = generate_with_ai(article)
     headline = ai_content["headline"]
     caption = ai_content["caption"]
@@ -370,7 +514,9 @@ def main():
     image_url = get_image_url(article, headline)
     full_caption = f"{caption}\n\nRead more: {article['link']}"
 
-    post_to_instagram(image_url, full_caption)
+    success = post_to_instagram(image_url, full_caption)
+    if success:
+        save_posted_history(posted_history, article["title"])
 
 
 if __name__ == "__main__":
